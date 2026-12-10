@@ -6,6 +6,7 @@ from __future__ import annotations
 import base64
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+import fcntl
 import json
 import math
 import os
@@ -15,12 +16,27 @@ import select
 import shutil
 import ssl
 import subprocess
+import sys
+import tempfile
+import threading
 import time
 import urllib.request
 
+_PLUGIN_DIR = str(pathlib.Path(__file__).resolve().parent)
+if _PLUGIN_DIR not in sys.path:
+    sys.path.insert(0, _PLUGIN_DIR)
+
+import telemetry_render
+
 SKETCHYBAR = "/opt/homebrew/bin/sketchybar"
+ASSETS_DIR = pathlib.Path(__file__).resolve().parent.parent / "assets"
+REFRESH_ICON_IDLE = str(ASSETS_DIR / "refresh.png")
+SPINNER_FRAMES = tuple(str(ASSETS_DIR / f"spinner_{i:02d}.png") for i in range(24))
+MANUAL_LOCK_PATH = pathlib.Path(tempfile.gettempdir()) / f"sketchybar_ai_manual_{os.getuid()}.lock"
 LOCAL_PROXY = "http://127.0.0.1:1081"
 KIMI_LEVELDB_DIR = pathlib.Path.home() / "Library/Application Support/kimi-desktop/Local Storage/leveldb"
+KIMI_CACHE_PATH = pathlib.Path(tempfile.gettempdir()) / f"sketchybar_kimi_cache_{os.getuid()}.json"
+KIMI_CACHE_GRACE_SECS = 300.0
 AGY_DAEMON_DIR = pathlib.Path.home() / ".gemini/antigravity/daemon"
 
 JWT_RE = re.compile(rb"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
@@ -32,26 +48,13 @@ COLOR_RED = "0xffff453a"
 COLOR_MUTED = "0xff8e8e93"
 
 ITEM_ORDER = (
-    "ai.agy_gem.hour",
-    "ai.agy_gem.week",
-    "ai.agy_cl.hour",
-    "ai.agy_cl.week",
-    "ai.gpt.hour",
-    "ai.gpt.week",
+    "ai.agy_gem",
+    "ai.agy_cl",
+    "ai.gpt",
     "ai.ds",
-    "ai.kimi.hour",
-    "ai.kimi.week",
+    "ai.kimi",
 )
-NBSP = "\u00a0"
 _ISO_FRAC_RE = re.compile(r"\.(\d+)(?=(?:Z|[+-]\d{2}:?\d{2})?$)", re.IGNORECASE)
-
-
-def color_for_remaining(pct: int) -> str:
-    if pct >= 40:
-        return COLOR_GREEN
-    if pct >= 15:
-        return COLOR_AMBER
-    return COLOR_RED
 
 
 def color_for_balance(amount: float) -> str:
@@ -106,33 +109,6 @@ def _format_reset_delta(reset_ts: float | None, now_ts: float, pct: int | None) 
     days = total_hours // 24
     rem_hours = total_hours % 24
     return f"{days}d{rem_hours}h" if rem_hours else f"{days}d"
-
-
-def _format_row(pct: int | None, reset_ts: float | None, now_ts: float, pct_w: int) -> tuple[str, str]:
-    if pct is None:
-        return ("—".rjust(pct_w, NBSP), COLOR_MUTED)
-    pct_str = f"{pct}%".rjust(pct_w, NBSP)
-    t_str = _format_reset_delta(reset_ts, now_ts, pct)
-    text = f"{pct_str}{NBSP}{t_str}" if t_str else pct_str
-    return (text, color_for_remaining(pct))
-
-
-def _format_stacked_pair(
-    prefix: str,
-    short_pct: int | None,
-    short_reset: float | None,
-    long_pct: int | None,
-    long_reset: float | None,
-    now_ts: float,
-) -> dict[str, tuple[str, str, int | None]]:
-    pct_w = max((len(f"{p}%") for p in (short_pct, long_pct) if p is not None), default=1)
-    hour_text, hour_color = _format_row(short_pct, short_reset, now_ts, pct_w)
-    week_text, week_color = _format_row(long_pct, long_reset, now_ts, pct_w)
-    col_w = max(14, math.ceil(max(len(hour_text), len(week_text)) * 6.5) + 2)
-    return {
-        f"{prefix}.hour": (hour_text, hour_color, col_w),
-        f"{prefix}.week": (week_text, week_color, col_w),
-    }
 
 
 # --- LevelDB / Snappy helpers ---
@@ -327,23 +303,63 @@ def _pid_alive(pid: int) -> bool:
         return False
 
 
-def fetch_antigravity() -> dict[str, tuple[str, str, int | None]]:
-    fallback: dict[str, tuple[str, str, int | None]] = {
-        "ai.agy_gem.hour": ("—", COLOR_MUTED, 14),
-        "ai.agy_gem.week": ("—", COLOR_MUTED, 14),
-        "ai.agy_cl.hour": ("—", COLOR_MUTED, 14),
-        "ai.agy_cl.week": ("—", COLOR_MUTED, 14),
+def _render_agy_pair(
+    g_short_pct: int | None,
+    g_short_reset: float | None,
+    g_long_pct: int | None,
+    g_long_reset: float | None,
+    c_short_pct: int | None,
+    c_short_reset: float | None,
+    c_long_pct: int | None,
+    c_long_reset: float | None,
+    now_ts: float,
+) -> dict[str, str]:
+    return {
+        "ai.agy_gem": telemetry_render.render_dual_bar_tile(
+            "ai_agy_gem",
+            ASSETS_DIR / "gemini_agy.png",
+            width_pt=174,
+            left_pad=29.0,
+            icon_pt=26.0,
+            bar_w=94.0,
+            short_pct=g_short_pct,
+            short_time=_format_reset_delta(g_short_reset, now_ts, g_short_pct) if g_short_pct is not None else "",
+            long_pct=g_long_pct,
+            long_time=_format_reset_delta(g_long_reset, now_ts, g_long_pct) if g_long_pct is not None else "",
+            left_divider_x=14.0,
+            right_divider=True,
+        ),
+        "ai.agy_cl": telemetry_render.render_dual_bar_tile(
+            "ai_agy_cl",
+            ASSETS_DIR / "claude_agy.png",
+            width_pt=159,
+            left_pad=14.0,
+            icon_pt=26.0,
+            bar_w=94.0,
+            short_pct=c_short_pct,
+            short_time=_format_reset_delta(c_short_reset, now_ts, c_short_pct) if c_short_pct is not None else "",
+            long_pct=c_long_pct,
+            long_time=_format_reset_delta(c_long_reset, now_ts, c_long_pct) if c_long_pct is not None else "",
+            right_divider=True,
+        ),
     }
+
+
+def _agy_fallback() -> dict[str, str]:
+    return _render_agy_pair(None, None, None, None, None, None, None, None, 0.0)
+
+
+def fetch_antigravity() -> dict[str, str]:
     try:
         if not AGY_DAEMON_DIR.is_dir():
-            return fallback
+            return _agy_fallback()
         files = sorted(
             AGY_DAEMON_DIR.glob("hub_*.json"),
             key=lambda p: p.stat().st_mtime,
             reverse=True,
         )
         if not files:
-            return fallback
+            return _agy_fallback()
 
         live_entries = []
         other_entries = []
@@ -395,7 +411,7 @@ def fetch_antigravity() -> dict[str, tuple[str, str, int | None]]:
                 break
 
         if not isinstance(data, dict):
-            return fallback
+            return _agy_fallback()
 
         groups = (data.get("response") or {}).get("groups") or []
         buckets: dict[str, dict] = {}
@@ -422,12 +438,19 @@ def fetch_antigravity() -> dict[str, tuple[str, str, int | None]]:
         c_short_pct, c_short_reset = bucket_info("3p-5h")
         c_long_pct, c_long_reset = bucket_info("3p-weekly")
 
-        result: dict[str, tuple[str, str, int | None]] = {}
-        result.update(_format_stacked_pair("ai.agy_gem", g_short_pct, g_short_reset, g_long_pct, g_long_reset, now_ts))
-        result.update(_format_stacked_pair("ai.agy_cl", c_short_pct, c_short_reset, c_long_pct, c_long_reset, now_ts))
-        return result
+        return _render_agy_pair(
+            g_short_pct,
+            g_short_reset,
+            g_long_pct,
+            g_long_reset,
+            c_short_pct,
+            c_short_reset,
+            c_long_pct,
+            c_long_reset,
+            now_ts,
+        )
     except Exception:
-        return fallback
+        return _agy_fallback()
 
 
 # --- 2. Codex / GPT ---
@@ -445,14 +468,28 @@ def _find_codex_bin() -> str | None:
     return None
 
 
-def fetch_codex() -> dict[str, tuple[str, str, int | None]]:
-    fallback: dict[str, tuple[str, str, int | None]] = {
-        "ai.gpt.hour": ("—", COLOR_MUTED, 14),
-        "ai.gpt.week": ("—", COLOR_MUTED, 14),
+def _render_gpt_tile(pct: int | None, reset_ts: float | None, now_ts: float) -> dict[str, str]:
+    time_str = _format_reset_delta(reset_ts, now_ts, pct) if pct is not None else ""
+    return {
+        "ai.gpt": telemetry_render.render_single_bar_tile(
+            "ai_gpt",
+            ASSETS_DIR / "openai.png",
+            width_pt=151,
+            left_pad=14.0,
+            icon_pt=22.0,
+            bar_w=90.0,
+            pct=pct,
+            time_str=time_str,
+            mode="remaining",
+            right_divider=True,
+        )
     }
+
+
+def fetch_codex() -> dict[str, str]:
     codex_bin = _find_codex_bin()
     if not codex_bin:
-        return fallback
+        return _render_gpt_tile(None, None, 0.0)
 
     env = os.environ.copy()
     env["HTTP_PROXY"] = LOCAL_PROXY
@@ -529,7 +566,7 @@ def fetch_codex() -> dict[str, tuple[str, str, int | None]]:
             buf.extend(chunk)
 
         if not isinstance(rl_result, dict):
-            return fallback
+            return _render_gpt_tile(None, None, 0.0)
 
         rl = rl_result.get("rateLimits")
         if not isinstance(rl, dict):
@@ -542,7 +579,7 @@ def fetch_codex() -> dict[str, tuple[str, str, int | None]]:
                             rl = v
                             break
         if not isinstance(rl, dict):
-            return fallback
+            return _render_gpt_tile(None, None, 0.0)
 
         short_pct: int | None = None
         short_reset: float | None = None
@@ -573,9 +610,12 @@ def fetch_codex() -> dict[str, tuple[str, str, int | None]]:
             elif long_pct is None:
                 long_pct, long_reset = rem, reset_ts
 
-        return _format_stacked_pair("ai.gpt", short_pct, short_reset, long_pct, long_reset, time.time())
+        pct, reset_ts = (long_pct, long_reset) if long_pct is not None else (short_pct, short_reset)
+        if pct is None:
+            return _render_gpt_tile(None, None, 0.0)
+        return _render_gpt_tile(pct, reset_ts, time.time())
     except Exception:
-        return fallback
+        return _render_gpt_tile(None, None, 0.0)
     finally:
         if proc is not None:
             try:
@@ -663,13 +703,27 @@ def _currency_symbol(curr: str) -> str:
     return {"USD": "$", "CNY": "¥", "EUR": "€", "GBP": "£"}.get(curr.upper(), "$")
 
 
-def _format_balance(curr: str, amount: float) -> tuple[str, str, int | None]:
+def _render_ds_tile(text: str, color: str) -> dict[str, tuple[str, int]]:
+    return {
+        "ai.ds": telemetry_render.render_balance_tile(
+            "ai_ds",
+            ASSETS_DIR / "deepseek.png",
+            left_pad=14.0,
+            icon_pt=22.0,
+            right_pad=14.0,
+            text=text,
+            color_hex=color,
+            right_divider=True,
+        )
+    }
+
+
+def _format_balance(curr: str, amount: float) -> dict[str, tuple[str, int]]:
     sym = _currency_symbol(curr)
-    return (f"{sym}{amount:.2f}", color_for_balance(amount), None)
+    return _render_ds_tile(f"{sym}{amount:.2f}", color_for_balance(amount))
 
 
-def fetch_deepseek() -> dict[str, tuple[str, str, int | None]]:
-    fallback: dict[str, tuple[str, str, int | None]] = {"ai.ds": ("—", COLOR_MUTED, None)}
+def fetch_deepseek() -> dict[str, tuple[str, int]]:
     try:
         seen_tokens: set[str] = set()
         for ldb_dir in _iter_chromium_leveldb_dirs():
@@ -705,11 +759,11 @@ def fetch_deepseek() -> dict[str, tuple[str, str, int | None]]:
                     totals[curr] = totals.get(curr, 0.0) + bal
             if totals:
                 if "USD" in totals:
-                    return {"ai.ds": _format_balance("USD", totals["USD"])}
+                    return _format_balance("USD", totals["USD"])
                 if "CNY" in totals:
-                    return {"ai.ds": _format_balance("CNY", totals["CNY"])}
+                    return _format_balance("CNY", totals["CNY"])
                 first_curr = next(iter(totals))
-                return {"ai.ds": _format_balance(first_curr, totals[first_curr])}
+                return _format_balance(first_curr, totals[first_curr])
 
         api_key = os.environ.get("DEEPSEEK_API_KEY")
         if api_key:
@@ -734,10 +788,10 @@ def fetch_deepseek() -> dict[str, tuple[str, str, int | None]]:
                 if chosen is not None:
                     curr = str(chosen.get("currency") or "USD").upper()
                     amount = float(chosen.get("total_balance") or 0.0)
-                    return {"ai.ds": _format_balance(curr, amount)}
+                    return _format_balance(curr, amount)
     except Exception:
         pass
-    return fallback
+    return _render_ds_tile("—", COLOR_MUTED)
 
 
 # --- 4. Kimi ---
@@ -752,6 +806,25 @@ def extract_kimi_desktop_token() -> str | None:
         entries = list(KIMI_LEVELDB_DIR.iterdir())
     except OSError:
         return None
+
+    def consider_bytes(buf: bytes) -> None:
+        nonlocal best_exp, best_tok
+        for match in JWT_RE.finditer(buf):
+            tok = match.group(0).decode("ascii", errors="ignore")
+            try:
+                payload_b64 = tok.split(".")[1]
+                payload_b64 += "=" * (-len(payload_b64) % 4)
+                payload = json.loads(base64.urlsafe_b64decode(payload_b64))
+                if payload.get("typ") != "access":
+                    continue
+                exp = int(payload.get("exp", 0))
+            except Exception:
+                continue
+            if exp > best_exp:
+                best_exp = exp
+                best_tok = tok
+
+    raw_files: list[tuple[pathlib.Path, bytes]] = []
     for path in entries:
         if path.suffix not in (".log", ".ldb") or not path.is_file():
             continue
@@ -759,22 +832,23 @@ def extract_kimi_desktop_token() -> str | None:
             raw = path.read_bytes()
         except OSError:
             continue
-        chunks = _iter_ldb_blocks(raw) if path.suffix == ".ldb" else (raw,)
-        for chunk in chunks:
-            for match in JWT_RE.finditer(chunk):
-                tok = match.group(0).decode("ascii", errors="ignore")
-                try:
-                    payload_b64 = tok.split(".")[1]
-                    payload_b64 += "=" * (-len(payload_b64) % 4)
-                    payload = json.loads(base64.urlsafe_b64decode(payload_b64))
-                    if payload.get("typ") != "access":
-                        continue
-                    exp = int(payload.get("exp", 0))
-                except Exception:
-                    continue
-                if exp > best_exp:
-                    best_exp = exp
-                    best_tok = tok
+        raw_files.append((path, raw))
+        decoded_entries = decode_ldb_entries(raw) if path.suffix == ".ldb" else decode_log_entries(raw)
+        for _, v, _, kind in decoded_entries:
+            if kind != 1 or not v:
+                continue
+            if v[0] == 0:
+                decoded_str = decode_chromium_str(v)
+                if decoded_str:
+                    consider_bytes(decoded_str.encode("utf-8", errors="ignore"))
+            else:
+                consider_bytes(v)
+
+    if best_tok is None:
+        for path, raw in raw_files:
+            chunks = _iter_ldb_blocks(raw) if path.suffix == ".ldb" else (raw,)
+            for chunk in chunks:
+                consider_bytes(chunk)
     return best_tok
 
 
@@ -801,15 +875,106 @@ def _quota_remaining_pct(detail: dict | None) -> int | None:
     return max(0, min(100, math.floor((rem / limit) * 100.0)))
 
 
-def fetch_kimi() -> dict[str, tuple[str, str, int | None]]:
-    fallback: dict[str, tuple[str, str, int | None]] = {
-        "ai.kimi.hour": ("—", COLOR_MUTED, 14),
-        "ai.kimi.week": ("—", COLOR_MUTED, 14),
+def _save_kimi_cache(
+    short_pct: int | None,
+    short_reset: float | None,
+    long_pct: int | None,
+    long_reset: float | None,
+    now_ts: float,
+) -> None:
+    payload = {
+        "short_pct": short_pct,
+        "short_reset": short_reset,
+        "long_pct": long_pct,
+        "long_reset": long_reset,
+        "fetched_at": now_ts,
     }
+    try:
+        fd, tmp_path = tempfile.mkstemp(
+            dir=str(KIMI_CACHE_PATH.parent),
+            prefix=f".{KIMI_CACHE_PATH.name}.",
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh)
+            os.replace(tmp_path, KIMI_CACHE_PATH)
+        except Exception:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
+def _load_kimi_cache(now_ts: float) -> tuple[int | None, float | None, int | None, float | None] | None:
+    try:
+        data = json.loads(KIMI_CACHE_PATH.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    fetched_at = data.get("fetched_at")
+    if not isinstance(fetched_at, (int, float)) or isinstance(fetched_at, bool):
+        return None
+    if now_ts - float(fetched_at) > KIMI_CACHE_GRACE_SECS:
+        return None
+    short_pct = data.get("short_pct")
+    long_pct = data.get("long_pct")
+    if not isinstance(short_pct, int) or isinstance(short_pct, bool):
+        short_pct = None
+    if not isinstance(long_pct, int) or isinstance(long_pct, bool):
+        long_pct = None
+    if short_pct is None and long_pct is None:
+        return None
+    short_reset = data.get("short_reset")
+    long_reset = data.get("long_reset")
+    if not isinstance(short_reset, (int, float)) or isinstance(short_reset, bool):
+        short_reset = None
+    if not isinstance(long_reset, (int, float)) or isinstance(long_reset, bool):
+        long_reset = None
+    return (
+        short_pct,
+        float(short_reset) if short_reset is not None else None,
+        long_pct,
+        float(long_reset) if long_reset is not None else None,
+    )
+
+
+def _render_kimi_tile(
+    short_pct: int | None,
+    short_reset: float | None,
+    long_pct: int | None,
+    long_reset: float | None,
+    now_ts: float,
+) -> dict[str, str]:
+    return {
+        "ai.kimi": telemetry_render.render_dual_bar_tile(
+            "ai_kimi",
+            ASSETS_DIR / "kimi.png",
+            width_pt=160,
+            left_pad=14.0,
+            icon_pt=22.0,
+            bar_w=98.0,
+            short_pct=short_pct,
+            short_time=_format_reset_delta(short_reset, now_ts, short_pct) if short_pct is not None else "",
+            long_pct=long_pct,
+            long_time=_format_reset_delta(long_reset, now_ts, long_pct) if long_pct is not None else "",
+            right_divider=False,
+        )
+    }
+
+
+def _kimi_fallback() -> dict[str, str]:
+    return _render_kimi_tile(None, None, None, None, 0.0)
+
+
+def fetch_kimi() -> dict[str, str]:
     try:
         token = extract_kimi_desktop_token()
         if not token:
-            return fallback
+            cached = _load_kimi_cache(time.time())
+            return _render_kimi_tile(*cached, time.time()) if cached else _kimi_fallback()
         req = urllib.request.Request(
             "https://www.kimi.com/apiv2/kimi.gateway.billing.v1.BillingService/GetUsages",
             data=json.dumps({"scope": ["FEATURE_CODING"]}).encode("utf-8"),
@@ -849,42 +1014,105 @@ def fetch_kimi() -> dict[str, tuple[str, str, int | None]]:
             long_reset_raw = first_usage["detail"].get("resetTime")
         long_reset = _parse_reset_ts(long_reset_raw)
 
-        return _format_stacked_pair(
-            "ai.kimi",
-            _quota_remaining_pct(short_detail),
-            short_reset,
-            _quota_remaining_pct(long_detail),
-            long_reset,
-            time.time(),
-        )
+        now_ts = time.time()
+        short_pct = _quota_remaining_pct(short_detail)
+        long_pct = _quota_remaining_pct(long_detail)
+        if short_pct is None and long_pct is None:
+            cached = _load_kimi_cache(now_ts)
+            return _render_kimi_tile(*cached, now_ts) if cached else _kimi_fallback()
+        _save_kimi_cache(short_pct, short_reset, long_pct, long_reset, now_ts)
+        return _render_kimi_tile(short_pct, short_reset, long_pct, long_reset, now_ts)
     except Exception:
-        return fallback
+        now_ts = time.time()
+        cached = _load_kimi_cache(now_ts)
+        return _render_kimi_tile(*cached, now_ts) if cached else _kimi_fallback()
+
+
+def _spin_refresh(stop_event: threading.Event) -> None:
+    period = 1.0 / 30.0
+    idx = 0
+    next_tick = time.monotonic()
+    while not stop_event.is_set():
+        subprocess.run(
+            [SKETCHYBAR, "--set", "ai.refresh", f"background.image={SPINNER_FRAMES[idx]}"],
+            check=False,
+        )
+        idx = (idx + 1) % len(SPINNER_FRAMES)
+        next_tick += period
+        delay = next_tick - time.monotonic()
+        if delay > 0:
+            stop_event.wait(delay)
+        else:
+            next_tick = time.monotonic()
 
 
 def main() -> None:
-    fetchers = (fetch_antigravity, fetch_codex, fetch_deepseek, fetch_kimi)
-    items: dict[str, tuple[str, str, int | None]] = {
-        name: ("—", COLOR_MUTED, None if name == "ai.ds" else 14) for name in ITEM_ORDER
-    }
-    with ThreadPoolExecutor(max_workers=len(fetchers)) as pool:
-        futures = [pool.submit(fn) for fn in fetchers]
-        for fut in futures:
-            try:
-                res = fut.result()
-                if isinstance(res, dict):
-                    items.update(res)
-            except Exception:
-                pass
+    manual = os.environ.get("AI_MANUAL") == "1"
+    lock_fh = None
+    stop_spin: threading.Event | None = None
+    spin_thread: threading.Thread | None = None
+    if manual:
+        try:
+            lock_fh = open(MANUAL_LOCK_PATH, "w", encoding="utf-8")
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if lock_fh is not None:
+                lock_fh.close()
+            return
+        except OSError:
+            if lock_fh is not None:
+                lock_fh.close()
+                lock_fh = None
+        stop_spin = threading.Event()
+        spin_thread = threading.Thread(target=_spin_refresh, args=(stop_spin,), daemon=True)
+        spin_thread.start()
 
-    args = [SKETCHYBAR]
-    for item_name in ITEM_ORDER:
-        label, color, width = items.get(
-            item_name, ("—", COLOR_MUTED, None if item_name == "ai.ds" else 14)
-        )
-        args.extend(["--set", item_name, f"label={label}", f"label.color={color}"])
-        if width is not None:
-            args.append(f"label.width={width}")
-    subprocess.run(args, check=False)
+    fetchers = (fetch_antigravity, fetch_codex, fetch_deepseek, fetch_kimi)
+    items: dict[str, str | tuple[str, int]] = {}
+    updated = False
+    try:
+        with ThreadPoolExecutor(max_workers=len(fetchers)) as pool:
+            futures = [pool.submit(fn) for fn in fetchers]
+            for fut in futures:
+                try:
+                    res = fut.result()
+                    if isinstance(res, dict):
+                        items.update(res)
+                except Exception:
+                    pass
+
+        args = [SKETCHYBAR]
+        for item_name in ITEM_ORDER:
+            val = items.get(item_name)
+            if isinstance(val, tuple):
+                img_path, width_pt = val
+                args.extend(["--set", item_name, f"background.image={img_path}", f"width={width_pt}"])
+            elif val:
+                args.extend(["--set", item_name, f"background.image={val}"])
+        if stop_spin is not None and spin_thread is not None:
+            stop_spin.set()
+            spin_thread.join(timeout=0.5)
+        if manual:
+            args.extend(["--set", "ai.refresh", f"background.image={REFRESH_ICON_IDLE}"])
+        if len(args) > 1:
+            subprocess.run(args, check=False)
+        updated = True
+    finally:
+        if stop_spin is not None:
+            stop_spin.set()
+        if spin_thread is not None:
+            spin_thread.join(timeout=0.5)
+        if manual and not updated:
+            subprocess.run(
+                [SKETCHYBAR, "--set", "ai.refresh", f"background.image={REFRESH_ICON_IDLE}"],
+                check=False,
+            )
+        if lock_fh is not None:
+            try:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+            lock_fh.close()
 
 
 if __name__ == "__main__":

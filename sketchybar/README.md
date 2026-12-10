@@ -1,18 +1,26 @@
-# SketchyBar: системный монитор и AI-квоты
+# SketchyBar: системный монитор, КБЖУ и AI-квоты
 
-Конфигурация [SketchyBar](https://felixkratz.github.io/SketchyBar/) в виде двух компактных плашек внизу экрана слева и справа от стандартного Dock в macOS (верхний Menu Bar и сам Dock остаются нетронутыми).
+Конфигурация [SketchyBar](https://felixkratz.github.io/SketchyBar/) в виде компактных плашек внизу экрана слева (`CPU · RAM`, `К · Б · Ж · У`) и справа (`AI-квоты`) от стандартного Dock в macOS (верхний Menu Bar и сам Dock остаются нетронутыми).
 
 ## Что отображается
 
-- **Левая плашка (`CPU · RAM`)** — обновляется каждые **3 секунды** скриптом `plugins/system_stats.sh`.
+- **Левая плашка (`CPU · RAM`)** — Telemetry Bars с Retina `@2x` иконками (`cpu.png`, `ram.png`) и прогресс-барами загрузки, обновляется каждые **3 секунды** скриптом `plugins/system_stats.sh` + `plugins/telemetry_render.py`.
   - **CPU**: суммарная загрузка `user + sys` по второму замеру `top -l 2 -n 0 -s 1` (чтобы не брать среднее с момента загрузки системы).
   - **RAM**: расчёт по `vm_stat`, совпадающий с формулой Activity Monitor (`(active + wired + occupied by compressor) / hw.memsize`).
   - **Клик**: открывает «Мониторинг системы» (`Activity Monitor`).
-- **Правая плашка (`5h/7d · Gem · Cl · GPT · DS · Kimi`)** — двухэтажная, обновляется каждые **60 секунд** через `plugins/ai_usage.sh` → `plugins/ai_usage.py` на чистой стандартной библиотеке Python 3.9 (без внешних зависимостей и без CodexBar). Все 4 провайдера опрашиваются параллельно в `ThreadPoolExecutor`:
-  - **Верхняя строка (`5h`)**: остаток часового (5h) лимита и время до его сброса (`1h05m`, `17m`, ...).
-  - **Нижняя строка (`7d`)**: остаток недельного/долгого лимита и время до его сброса (`6d10h`, ...).
-  - **DeepSeek (`DS`)**: отображается по центру одной строкой (баланс в валюте без окна сброса).
-  - **Клик**: немедленно запускает обновление квот.
+- **Вторая левая плашка (`К · Б · Ж · У`)** — Telemetry Bars (4B) с сегодняшним КБЖУ из `https://health.adrofa.ru/api/food`, обновляется каждые **60 секунд** скриптом `plugins/health_macros.sh` → `plugins/health_macros.py`:
+  - **К** (ккал, amber), **Б** (белки, blue), **Ж** (жиры, green), **У** (углеводы, purple): векторные `@2x` градиентные иконки (`flame`, `meat`, `drop`, `wheat` — `macro_{k,b,j,u}.png`), `факт/норма` + процент от нормы и полоса прогресса (`> 105%` ккал или `> 115%` жиров подсвечиваются красным).
+  - **Клик**: обновляет данные и открывает `https://health.adrofa.ru/food-log`.
+- **Правая плашка (`↻ · Gem(AGY) · Cl(AGY) · GPT · DS · Kimi`)** — Telemetry Bars (4B), рендерится в `@2x` Retina-тайлы через `plugins/telemetry_render.py` и обновляется каждые **60 секунд** через `plugins/ai_usage.sh` → `plugins/ai_usage.py` (все 4 провайдера опрашиваются параллельно в `ThreadPoolExecutor`):
+  - **Gemini & Claude (`Antigravity`)**: иконки моделей с круглым саб-бейджем Antigravity и двумя шкалами прогресса (`5h` сверху, `7d` снизу).
+  - **GPT (`GPT`)**: одна шкала прогресса (недельный остаток с временем сброса, т.к. OpenAI Pro отдаёт только 7d-окно).
+  - **DeepSeek (`DS`)**: баланс в валюте без шкалы прогресса.
+  - **Kimi (`Kimi`)**: две шкалы прогресса (`5h` и долгое окно).
+  - **Клик**: `↻` запускает 24-кадровый 30 FPS нейтральный спиннер ожидания и немедленно обновляет квоты; клик по нейронке открывает соответствующее приложение (`Antigravity`, `ChatGPT`, `DeepSeek Harness`, `Kimi`).
+
+- **Автоскрытие на узких экранах и всплытие из углов поверх Dock (`plugins/corner_hover.swift` + `plugins/corner_hover.sh`)**:
+  - На широких экранах (где слева и справа от Dock достаточно места, например `3440×1440`) все 3 плашки всегда видимы и при наведении на второй экран не перерисовываются (без мерцания).
+  - На узких или конфликтующих с Dock экранах (например `1024×666`) перекрывающие плашки скрыты, а при наведении в нижний угол (`120×28pt`, мгновенно при 40 Hz) появляется нативный оверлей (`NSPanel`, `layer=25`) поверх Dock: левый угол → `CPU/RAM + КБЖУ` (`884pt`), правый угол → `AI-квоты` (`807pt`).
 
 ## Как работают провайдеры (`plugins/ai_usage.py`)
 
@@ -28,7 +36,7 @@
 2. **Codex / GPT (`GPT`)**
    - Ищет бинарник `codex` (`/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex`, `CodexCLI.app`, `/opt/homebrew/bin/codex` или `PATH`).
    - Запускает `codex app-server` с прокси `http://127.0.0.1:1081`, выполняет JSON-RPC handshake (`initialize` → `initialized` → `account/rateLimits/read`) с жёстким таймаутом 10 секунд через `select.select` и гарантированно завершает дочерний процесс в блоке `finally`.
-   - Раскладывает окна лимитов по длительности (`<= 360` мин — 5-часовое окно, `>= 1440` мин — недельное) и вычисляет остаток `100 - usedPercent`.
+   - Раскладывает окна лимитов по длительности (`<= 360` мин — 5-часовое окно, `>= 1440` мин — недельное), вычисляет остаток `100 - usedPercent` и показывает недельный лимит одной строкой (с фолбэком на короткое окно, если недельного нет).
 
 3. **DeepSeek (`DS`)**
    - Читает Chromium Local Storage LevelDB (`.ldb` со Snappy-сжатием и prefix-кодированием ключей + `.log` WAL-журнал) по профилям Google Chrome, Chromium, Arc, Brave, Edge и Yandex Browser.
@@ -52,8 +60,9 @@
 ## Требования
 
 - macOS + [SketchyBar](https://felixkratz.github.io/SketchyBar/) (`/opt/homebrew/bin/sketchybar`)
-- Системный `/usr/bin/python3` (Python 3.9+, дополнительных пакетов не требуется)
-- Шрифты `SF Pro`, `SF Mono` и `Menlo` (встроены в macOS)
+- Системный `/usr/bin/python3` (Python 3.9+ и Pillow для рендера `@2x` Telemetry Bars)
+- Xcode Command Line Tools (`swiftc` — для компиляции `plugins/corner_hover.swift`)
+- Шрифты `SF Pro`, `SF Mono` (встроены в macOS)
 
 ## Установка
 
@@ -84,6 +93,12 @@ brew services start sketchybar
 ~/.config/sketchybar/plugins/ai_usage.sh
 ```
 
+Принудительно обновить плашку КБЖУ:
+
+```bash
+~/.config/sketchybar/plugins/health_macros.sh
+```
+
 Принудительно обновить системную плашку:
 
 ```bash
@@ -93,8 +108,8 @@ brew services start sketchybar
 Проверить текущие значения элементов SketchyBar:
 
 ```bash
-for item in sys.cpu sys.ram ai.agy_gem.hour ai.agy_gem.week ai.agy_cl.hour ai.agy_cl.week ai.gpt.hour ai.gpt.week ai.ds ai.kimi.hour ai.kimi.week; do
+for item in sys.cpu sys.ram health.kcal health.protein health.fat health.carbs ai.refresh ai.agy_gem ai.agy_cl ai.gpt ai.ds ai.kimi; do
   echo -n "$item: "
-  sketchybar --query "$item" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["label"]["value"], d["label"]["color"])'
+  sketchybar --query "$item" | python3 -c 'import json,sys; d=json.load(sys.stdin); img=d["geometry"]["background"]["image"]; print(img["value"], img["drawing"], img["scale"])'
 done
 ```

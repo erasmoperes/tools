@@ -33,21 +33,10 @@ RAM_PCT=$(/usr/bin/vm_stat 2>/dev/null | /usr/bin/awk -v ps="$PAGE_SIZE" -v tota
   }
 ')
 
-color_for_load() {
-  local pct="$1"
-  if [[ "$pct" == "--" ]]; then
-    echo "0xff8e8e93"
-  elif (( pct >= 85 )); then
-    echo "0xffff453a"
-  elif (( pct >= 60 )); then
-    echo "0xffff9f0a"
-  else
-    echo "0xff30d158"
-  fi
-}
+TILES=$(/usr/bin/python3 "$HOME/.config/sketchybar/plugins/telemetry_render.py" sys "$CPU_PCT" "$RAM_PCT") || exit 0
+CPU_IMG=$(printf '%s\n' "$TILES" | /usr/bin/sed -n '1p')
+RAM_IMG=$(printf '%s\n' "$TILES" | /usr/bin/sed -n '2p')
 
-CPU_COLOR=$(color_for_load "$CPU_PCT")
-RAM_COLOR=$(color_for_load "$RAM_PCT")
-
-"$SKETCHYBAR" --set sys.cpu label="${CPU_PCT}%" label.color="$CPU_COLOR" \
-              --set sys.ram label="${RAM_PCT}%" label.color="$RAM_COLOR"
+[[ -n "$CPU_IMG" && -n "$RAM_IMG" ]] && \
+  "$SKETCHYBAR" --set sys.cpu background.image="$CPU_IMG" \
+                --set sys.ram background.image="$RAM_IMG"
