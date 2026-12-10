@@ -3,7 +3,7 @@ set -euo pipefail
 umask 022
 version='@VERSION@'
 expected='@SHA256@'
-url="https://github.com/erasmoperes/adrofa-tools/releases/download/v$version/adrofa-tools-macos-universal.zip"
+url="https://github.com/erasmoperes/tools/releases/download/v$version/adrofa-tools-macos-universal.zip"
 fail() { echo "Ошибка: $*" >&2; exit 1; }
 [[ "$(uname -s)" == Darwin ]] || fail "Нужна macOS."
 (( $(/usr/bin/sw_vers -productVersion | cut -d. -f1) >= 13 )) || fail "Нужна macOS 13 или новее."
