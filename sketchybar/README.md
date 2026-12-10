@@ -8,7 +8,10 @@
   - **CPU**: суммарная загрузка `user + sys` по второму замеру `top -l 2 -n 0 -s 1` (чтобы не брать среднее с момента загрузки системы).
   - **RAM**: расчёт по `vm_stat`, совпадающий с формулой Activity Monitor (`(active + wired + occupied by compressor) / hw.memsize`).
   - **Клик**: открывает «Мониторинг системы» (`Activity Monitor`).
-- **Правая плашка (`Gem · Cl · GPT · DS · Kimi`)** — обновляется каждые **90 секунд** через `plugins/ai_usage.sh` → `plugins/ai_usage.py` на чистой стандартной библиотеке Python 3.9 (без внешних зависимостей и без CodexBar). Все 4 провайдера опрашиваются параллельно в `ThreadPoolExecutor`.
+- **Правая плашка (`5h/7d · Gem · Cl · GPT · DS · Kimi`)** — двухэтажная, обновляется каждые **60 секунд** через `plugins/ai_usage.sh` → `plugins/ai_usage.py` на чистой стандартной библиотеке Python 3.9 (без внешних зависимостей и без CodexBar). Все 4 провайдера опрашиваются параллельно в `ThreadPoolExecutor`:
+  - **Верхняя строка (`5h`)**: остаток часового (5h) лимита и время до его сброса (`1h05m`, `17m`, ...).
+  - **Нижняя строка (`7d`)**: остаток недельного/долгого лимита и время до его сброса (`6d10h`, ...).
+  - **DeepSeek (`DS`)**: отображается по центру одной строкой (баланс в валюте без окна сброса).
   - **Клик**: немедленно запускает обновление квот.
 
 ## Как работают провайдеры (`plugins/ai_usage.py`)
@@ -50,7 +53,7 @@
 
 - macOS + [SketchyBar](https://felixkratz.github.io/SketchyBar/) (`/opt/homebrew/bin/sketchybar`)
 - Системный `/usr/bin/python3` (Python 3.9+, дополнительных пакетов не требуется)
-- Шрифты `SF Pro` и `SF Mono` (встроены в macOS)
+- Шрифты `SF Pro`, `SF Mono` и `Menlo` (встроены в macOS)
 
 ## Установка
 
@@ -90,7 +93,7 @@ brew services start sketchybar
 Проверить текущие значения элементов SketchyBar:
 
 ```bash
-for item in sys.cpu sys.ram ai.agy_gem ai.agy_cl ai.gpt ai.ds ai.kimi; do
+for item in sys.cpu sys.ram ai.agy_gem.hour ai.agy_gem.week ai.agy_cl.hour ai.agy_cl.week ai.gpt.hour ai.gpt.week ai.ds ai.kimi.hour ai.kimi.week; do
   echo -n "$item: "
   sketchybar --query "$item" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["label"]["value"], d["label"]["color"])'
 done

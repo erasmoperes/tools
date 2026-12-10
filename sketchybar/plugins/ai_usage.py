@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import base64
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 import json
 import math
 import os
@@ -30,7 +31,19 @@ COLOR_AMBER = "0xffff9f0a"
 COLOR_RED = "0xffff453a"
 COLOR_MUTED = "0xff8e8e93"
 
-ITEM_ORDER = ("ai.agy_gem", "ai.agy_cl", "ai.gpt", "ai.ds", "ai.kimi")
+ITEM_ORDER = (
+    "ai.agy_gem.hour",
+    "ai.agy_gem.week",
+    "ai.agy_cl.hour",
+    "ai.agy_cl.week",
+    "ai.gpt.hour",
+    "ai.gpt.week",
+    "ai.ds",
+    "ai.kimi.hour",
+    "ai.kimi.week",
+)
+NBSP = "\u00a0"
+_ISO_FRAC_RE = re.compile(r"\.(\d+)(?=(?:Z|[+-]\d{2}:?\d{2})?$)", re.IGNORECASE)
 
 
 def color_for_remaining(pct: int) -> str:
@@ -49,13 +62,77 @@ def color_for_balance(amount: float) -> str:
     return COLOR_RED
 
 
-def _format_pair(short_pct: int | None, long_pct: int | None) -> tuple[str, str]:
-    if short_pct is None and long_pct is None:
-        return ("—", COLOR_MUTED)
-    s = str(short_pct) if short_pct is not None else "—"
-    l = str(long_pct) if long_pct is not None else "—"
-    worst = min(v for v in (short_pct, long_pct) if v is not None)
-    return (f"{s}/{l}%", color_for_remaining(worst))
+def _parse_reset_ts(val: object) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        ts = float(val)
+        return ts / 1000.0 if ts > 1e12 else ts
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return None
+        try:
+            ts = float(s)
+            return ts / 1000.0 if ts > 1e12 else ts
+        except ValueError:
+            pass
+        if s.endswith(("Z", "z")):
+            s = s[:-1] + "+00:00"
+        s = _ISO_FRAC_RE.sub(lambda m: "." + (m.group(1) + "000000")[:6], s)
+        try:
+            dt = datetime.fromisoformat(s)
+        except ValueError:
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    return None
+
+
+def _format_reset_delta(reset_ts: float | None, now_ts: float, pct: int | None) -> str:
+    if reset_ts is None:
+        return ""
+    delta = reset_ts - now_ts
+    if delta <= 0:
+        return "" if (pct is not None and pct >= 100) else "0m"
+    total_mins = int(math.ceil(delta / 60.0))
+    if total_mins < 60:
+        return f"{total_mins}m"
+    total_hours = total_mins // 60
+    rem_mins = total_mins % 60
+    if total_hours < 24:
+        return f"{total_hours}h{rem_mins:02d}m" if rem_mins else f"{total_hours}h"
+    days = total_hours // 24
+    rem_hours = total_hours % 24
+    return f"{days}d{rem_hours}h" if rem_hours else f"{days}d"
+
+
+def _format_row(pct: int | None, reset_ts: float | None, now_ts: float, pct_w: int) -> tuple[str, str]:
+    if pct is None:
+        return ("—".rjust(pct_w, NBSP), COLOR_MUTED)
+    pct_str = f"{pct}%".rjust(pct_w, NBSP)
+    t_str = _format_reset_delta(reset_ts, now_ts, pct)
+    text = f"{pct_str}{NBSP}{t_str}" if t_str else pct_str
+    return (text, color_for_remaining(pct))
+
+
+def _format_stacked_pair(
+    prefix: str,
+    short_pct: int | None,
+    short_reset: float | None,
+    long_pct: int | None,
+    long_reset: float | None,
+    now_ts: float,
+) -> dict[str, tuple[str, str, int | None]]:
+    pct_w = max((len(f"{p}%") for p in (short_pct, long_pct) if p is not None), default=1)
+    hour_text, hour_color = _format_row(short_pct, short_reset, now_ts, pct_w)
+    week_text, week_color = _format_row(long_pct, long_reset, now_ts, pct_w)
+    col_w = max(14, math.ceil(max(len(hour_text), len(week_text)) * 6.5) + 2)
+    return {
+        f"{prefix}.hour": (hour_text, hour_color, col_w),
+        f"{prefix}.week": (week_text, week_color, col_w),
+    }
 
 
 # --- LevelDB / Snappy helpers ---
@@ -250,8 +327,13 @@ def _pid_alive(pid: int) -> bool:
         return False
 
 
-def fetch_antigravity() -> dict[str, tuple[str, str]]:
-    fallback = {"ai.agy_gem": ("—", COLOR_MUTED), "ai.agy_cl": ("—", COLOR_MUTED)}
+def fetch_antigravity() -> dict[str, tuple[str, str, int | None]]:
+    fallback: dict[str, tuple[str, str, int | None]] = {
+        "ai.agy_gem.hour": ("—", COLOR_MUTED, 14),
+        "ai.agy_gem.week": ("—", COLOR_MUTED, 14),
+        "ai.agy_cl.hour": ("—", COLOR_MUTED, 14),
+        "ai.agy_cl.week": ("—", COLOR_MUTED, 14),
+    }
     try:
         if not AGY_DAEMON_DIR.is_dir():
             return fallback
@@ -323,20 +405,27 @@ def fetch_antigravity() -> dict[str, tuple[str, str]]:
                 if bid:
                     buckets[bid] = b
 
-        def pct(bucket_id: str) -> int | None:
+        def bucket_info(bucket_id: str) -> tuple[int | None, float | None]:
             b = buckets.get(bucket_id)
             if not isinstance(b, dict) or b.get("remainingFraction") is None:
-                return None
+                return (None, None)
             try:
                 frac = float(b["remainingFraction"])
-                return max(0, min(100, math.floor(frac * 100.0)))
+                pct = max(0, min(100, math.floor(frac * 100.0)))
             except (TypeError, ValueError):
-                return None
+                return (None, None)
+            return (pct, _parse_reset_ts(b.get("resetTime")))
 
-        return {
-            "ai.agy_gem": _format_pair(pct("gemini-5h"), pct("gemini-weekly")),
-            "ai.agy_cl": _format_pair(pct("3p-5h"), pct("3p-weekly")),
-        }
+        now_ts = time.time()
+        g_short_pct, g_short_reset = bucket_info("gemini-5h")
+        g_long_pct, g_long_reset = bucket_info("gemini-weekly")
+        c_short_pct, c_short_reset = bucket_info("3p-5h")
+        c_long_pct, c_long_reset = bucket_info("3p-weekly")
+
+        result: dict[str, tuple[str, str, int | None]] = {}
+        result.update(_format_stacked_pair("ai.agy_gem", g_short_pct, g_short_reset, g_long_pct, g_long_reset, now_ts))
+        result.update(_format_stacked_pair("ai.agy_cl", c_short_pct, c_short_reset, c_long_pct, c_long_reset, now_ts))
+        return result
     except Exception:
         return fallback
 
@@ -356,8 +445,11 @@ def _find_codex_bin() -> str | None:
     return None
 
 
-def fetch_codex() -> dict[str, tuple[str, str]]:
-    fallback = {"ai.gpt": ("—", COLOR_MUTED)}
+def fetch_codex() -> dict[str, tuple[str, str, int | None]]:
+    fallback: dict[str, tuple[str, str, int | None]] = {
+        "ai.gpt.hour": ("—", COLOR_MUTED, 14),
+        "ai.gpt.week": ("—", COLOR_MUTED, 14),
+    }
     codex_bin = _find_codex_bin()
     if not codex_bin:
         return fallback
@@ -453,7 +545,9 @@ def fetch_codex() -> dict[str, tuple[str, str]]:
             return fallback
 
         short_pct: int | None = None
+        short_reset: float | None = None
         long_pct: int | None = None
+        long_reset: float | None = None
         for win in (rl.get("primary"), rl.get("secondary")):
             if not isinstance(win, dict) or win.get("usedPercent") is None:
                 continue
@@ -461,6 +555,7 @@ def fetch_codex() -> dict[str, tuple[str, str]]:
                 rem = max(0, min(100, math.floor(100.0 - float(win["usedPercent"]))))
             except (TypeError, ValueError):
                 continue
+            reset_ts = _parse_reset_ts(win.get("resetsAt") or win.get("resetAt") or win.get("resets_at"))
             mins = win.get("windowDurationMins")
             if mins is None:
                 mins = win.get("windowMinutes")
@@ -470,15 +565,15 @@ def fetch_codex() -> dict[str, tuple[str, str]]:
                 mins_val = None
 
             if mins_val is not None and mins_val <= 360:
-                short_pct = rem
+                short_pct, short_reset = rem, reset_ts
             elif mins_val is not None and mins_val >= 1440:
-                long_pct = rem
+                long_pct, long_reset = rem, reset_ts
             elif short_pct is None:
-                short_pct = rem
+                short_pct, short_reset = rem, reset_ts
             elif long_pct is None:
-                long_pct = rem
+                long_pct, long_reset = rem, reset_ts
 
-        return {"ai.gpt": _format_pair(short_pct, long_pct)}
+        return _format_stacked_pair("ai.gpt", short_pct, short_reset, long_pct, long_reset, time.time())
     except Exception:
         return fallback
     finally:
@@ -568,13 +663,13 @@ def _currency_symbol(curr: str) -> str:
     return {"USD": "$", "CNY": "¥", "EUR": "€", "GBP": "£"}.get(curr.upper(), "$")
 
 
-def _format_balance(curr: str, amount: float) -> tuple[str, str]:
+def _format_balance(curr: str, amount: float) -> tuple[str, str, int | None]:
     sym = _currency_symbol(curr)
-    return (f"{sym}{amount:.2f}", color_for_balance(amount))
+    return (f"{sym}{amount:.2f}", color_for_balance(amount), None)
 
 
-def fetch_deepseek() -> dict[str, tuple[str, str]]:
-    fallback = {"ai.ds": ("—", COLOR_MUTED)}
+def fetch_deepseek() -> dict[str, tuple[str, str, int | None]]:
+    fallback: dict[str, tuple[str, str, int | None]] = {"ai.ds": ("—", COLOR_MUTED, None)}
     try:
         seen_tokens: set[str] = set()
         for ldb_dir in _iter_chromium_leveldb_dirs():
@@ -706,8 +801,11 @@ def _quota_remaining_pct(detail: dict | None) -> int | None:
     return max(0, min(100, math.floor((rem / limit) * 100.0)))
 
 
-def fetch_kimi() -> dict[str, tuple[str, str]]:
-    fallback = {"ai.kimi": ("—", COLOR_MUTED)}
+def fetch_kimi() -> dict[str, tuple[str, str, int | None]]:
+    fallback: dict[str, tuple[str, str, int | None]] = {
+        "ai.kimi.hour": ("—", COLOR_MUTED, 14),
+        "ai.kimi.week": ("—", COLOR_MUTED, 14),
+    }
     try:
         token = extract_kimi_desktop_token()
         if not token:
@@ -745,20 +843,28 @@ def fetch_kimi() -> dict[str, tuple[str, str]]:
         if not isinstance(long_detail, dict):
             long_detail = first_usage.get("detail")
 
-        return {
-            "ai.kimi": _format_pair(
-                _quota_remaining_pct(short_detail),
-                _quota_remaining_pct(long_detail),
-            )
-        }
+        short_reset = _parse_reset_ts((short_detail or {}).get("resetTime") if isinstance(short_detail, dict) else None)
+        long_reset_raw = (long_detail or {}).get("resetTime") if isinstance(long_detail, dict) else None
+        if long_reset_raw is None and isinstance(first_usage.get("detail"), dict):
+            long_reset_raw = first_usage["detail"].get("resetTime")
+        long_reset = _parse_reset_ts(long_reset_raw)
+
+        return _format_stacked_pair(
+            "ai.kimi",
+            _quota_remaining_pct(short_detail),
+            short_reset,
+            _quota_remaining_pct(long_detail),
+            long_reset,
+            time.time(),
+        )
     except Exception:
         return fallback
 
 
 def main() -> None:
     fetchers = (fetch_antigravity, fetch_codex, fetch_deepseek, fetch_kimi)
-    items: dict[str, tuple[str, str]] = {
-        name: ("—", COLOR_MUTED) for name in ITEM_ORDER
+    items: dict[str, tuple[str, str, int | None]] = {
+        name: ("—", COLOR_MUTED, None if name == "ai.ds" else 14) for name in ITEM_ORDER
     }
     with ThreadPoolExecutor(max_workers=len(fetchers)) as pool:
         futures = [pool.submit(fn) for fn in fetchers]
@@ -772,8 +878,12 @@ def main() -> None:
 
     args = [SKETCHYBAR]
     for item_name in ITEM_ORDER:
-        label, color = items.get(item_name, ("—", COLOR_MUTED))
+        label, color, width = items.get(
+            item_name, ("—", COLOR_MUTED, None if item_name == "ai.ds" else 14)
+        )
         args.extend(["--set", item_name, f"label={label}", f"label.color={color}"])
+        if width is not None:
+            args.append(f"label.width={width}")
     subprocess.run(args, check=False)
 
 
