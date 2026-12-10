@@ -1,0 +1,114 @@
+#!/usr/bin/env bash
+
+PLUGIN_DIR="$HOME/.config/sketchybar/plugins"
+
+# Transparent bottom container flanking the native macOS Dock (top Menu Bar and Dock stay untouched)
+sketchybar --bar \
+  position=bottom \
+  height=44 \
+  y_offset=12 \
+  margin=16 \
+  color=0x00000000 \
+  blur_radius=0 \
+  sticky=on \
+  topmost=off \
+  padding_left=0 \
+  padding_right=0
+
+# Clean native macOS typography (no Nerd Fonts required)
+sketchybar --default \
+  icon.font="SF Pro:Semibold:11.0" \
+  icon.color=0xffa1a1aa \
+  icon.padding_left=8 \
+  icon.padding_right=4 \
+  label.font="SF Mono:Medium:12.0" \
+  label.color=0xfff2f2f7 \
+  label.padding_left=0 \
+  label.padding_right=10 \
+  background.drawing=off
+
+# --- Left Pill: CPU & RAM (left of Dock) ---
+sketchybar --add item sys.cpu left \
+           --set sys.cpu \
+                 icon="CPU" \
+                 label="--%" \
+                 update_freq=3 \
+                 script="$PLUGIN_DIR/system_stats.sh" \
+                 click_script="open -a 'Activity Monitor'"
+
+sketchybar --add item sys.ram left \
+           --set sys.ram \
+                 icon="RAM" \
+                 label="--%" \
+                 icon.padding_left=4 \
+                 click_script="open -a 'Activity Monitor'"
+
+sketchybar --add bracket sys_pill sys.cpu sys.ram \
+           --set sys_pill \
+                 background.drawing=on \
+                 background.color=0xd81c1c20 \
+                 background.corner_radius=14 \
+                 background.height=36 \
+                 background.border_width=1 \
+                 background.border_color=0x33ffffff
+
+# --- Right Pill: AI Usage (right of Dock) ---
+# Items with position=right are laid out right-to-left, so add in reverse order
+# to display visually as: Gem · Cl · GPT · DS · Kimi
+AI_CLICK="$PLUGIN_DIR/ai_usage.sh"
+
+sketchybar --add item ai.kimi right \
+           --set ai.kimi \
+                 icon="Kimi" \
+                 label="—" \
+                 label.color=0xff8e8e93 \
+                 icon.padding_left=4 \
+                 click_script="$AI_CLICK"
+
+sketchybar --add item ai.ds right \
+           --set ai.ds \
+                 icon="DS" \
+                 label="—" \
+                 label.color=0xff8e8e93 \
+                 icon.padding_left=4 \
+                 label.padding_right=6 \
+                 click_script="$AI_CLICK"
+
+sketchybar --add item ai.gpt right \
+           --set ai.gpt \
+                 icon="GPT" \
+                 label="—" \
+                 label.color=0xff8e8e93 \
+                 icon.padding_left=4 \
+                 label.padding_right=6 \
+                 click_script="$AI_CLICK"
+
+sketchybar --add item ai.agy_cl right \
+           --set ai.agy_cl \
+                 icon="Cl" \
+                 label="—" \
+                 label.color=0xff8e8e93 \
+                 icon.padding_left=4 \
+                 label.padding_right=6 \
+                 click_script="$AI_CLICK"
+
+sketchybar --add item ai.agy_gem right \
+           --set ai.agy_gem \
+                 icon="Gem" \
+                 label="—" \
+                 label.color=0xff8e8e93 \
+                 label.padding_right=6 \
+                 update_freq=90 \
+                 script="$PLUGIN_DIR/ai_usage.sh" \
+                 click_script="$AI_CLICK"
+
+sketchybar --add bracket ai_pill ai.kimi ai.ds ai.gpt ai.agy_cl ai.agy_gem \
+           --set ai_pill \
+                 background.drawing=on \
+                 background.color=0xd81c1c20 \
+                 background.corner_radius=14 \
+                 background.height=36 \
+                 background.border_width=1 \
+                 background.border_color=0x33ffffff
+
+sketchybar --update
