@@ -16,8 +16,8 @@ private let RIGHT_W: CGFloat = 807.0
 private let PILL_H: CGFloat = 68.0
 private let BAR_BOTTOM_OFFSET: CGFloat = 5.0
 private let MARGIN: CGFloat = 16.0
-private let CORNER_W: CGFloat = 120.0
-private let CORNER_H: CGFloat = 28.0
+// Quartz reports the cursor at the far edge one coordinate step inside the display.
+private let CORNER_EDGE_TOLERANCE: CGFloat = 1.0 / 64.0
 private let KEEP_H: CGFloat = 96.0
 private let KEEP_PAD: CGFloat = 28.0
 private let GRACE_SEC: TimeInterval = 0.28
@@ -620,13 +620,13 @@ private final class OverlayManager {
     private func detectCorner(at pt: CGPoint) -> OverlayTarget? {
         for d in displays {
             let f = d.cgFrame
-            guard pt.x >= f.minX && pt.x <= f.maxX && pt.y >= f.minY && pt.y <= f.maxY else {
+            guard f.contains(pt), pt.y >= f.maxY - CORNER_EDGE_TOLERANCE else {
                 continue
             }
-            if !d.leftFits && pt.x <= f.minX + CORNER_W && pt.y >= f.maxY - CORNER_H {
+            if !d.leftFits && pt.x <= f.minX + CORNER_EDGE_TOLERANCE {
                 return OverlayTarget(displayId: d.id, side: .left)
             }
-            if !d.rightFits && pt.x >= f.maxX - CORNER_W && pt.y >= f.maxY - CORNER_H {
+            if !d.rightFits && pt.x >= f.maxX - CORNER_EDGE_TOLERANCE {
                 return OverlayTarget(displayId: d.id, side: .right)
             }
         }
