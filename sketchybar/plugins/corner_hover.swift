@@ -2,6 +2,7 @@ import AppKit
 import CoreGraphics
 import Darwin
 import Foundation
+import QuartzCore
 
 private let LEFT_ITEMS = [
     "sys.cpu", "sys.ram", "sys_pill", "sys.gap",
@@ -15,9 +16,10 @@ private let LEFT_W: CGFloat = 884.0
 private let RIGHT_W: CGFloat = 807.0
 private let PILL_H: CGFloat = 68.0
 private let BAR_BOTTOM_OFFSET: CGFloat = 5.0
+private let RESTING_PILL_BOTTOM_OFFSET: CGFloat = 9.0
 private let MARGIN: CGFloat = 16.0
-// Quartz reports the cursor at the far edge one coordinate step inside the display.
-private let CORNER_EDGE_TOLERANCE: CGFloat = 1.0 / 64.0
+private let SIDE_EDGE_WIDTH: CGFloat = 4.0
+private let SIDE_EDGE_HEIGHT: ClosedRange<CGFloat> = 24.0...56.0
 private let KEEP_H: CGFloat = 96.0
 private let KEEP_PAD: CGFloat = 28.0
 private let GRACE_SEC: TimeInterval = 0.28
@@ -372,7 +374,7 @@ private final class PillBoxView: NSView {
     override func draw(_ dirtyRect: NSRect) {
         let rect = bounds.insetBy(dx: 0.5, dy: 0.5)
         let path = NSBezierPath(roundedRect: rect, xRadius: 20.0, yRadius: 20.0)
-        NSColor(srgbRed: 28.0 / 255.0, green: 28.0 / 255.0, blue: 32.0 / 255.0, alpha: 216.0 / 255.0).setFill()
+        NSColor(srgbRed: 28.0 / 255.0, green: 28.0 / 255.0, blue: 32.0 / 255.0, alpha: 240.0 / 255.0).setFill()
         path.fill()
         NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 51.0 / 255.0).setStroke()
         path.lineWidth = 1.0
@@ -439,6 +441,7 @@ private final class OverlayManager {
     private var lastResting: RestingBarState?
 
     private var activeOverlay: OverlayTarget?
+    private var previousEdge: OverlayTarget?
     private var exitStart: TimeInterval?
     private var lastTileReload: TimeInterval = 0
     var pendingRetry = false
@@ -517,6 +520,7 @@ private final class OverlayManager {
         p.ignoresMouseEvents = false
         p.alphaValue = 0
         let root = NSView(frame: CGRect(x: 0, y: 0, width: width, height: PILL_H))
+        root.wantsLayer = true
         p.contentView = root
         return p
     }
@@ -534,6 +538,7 @@ private final class OverlayManager {
     }
 
     func refreshGeometry() {
+        previousEdge = nil
         if activeOverlay != nil {
             hideOverlay(animated: false)
         }
@@ -548,16 +553,76 @@ private final class OverlayManager {
         baseLeft = displays.filter(\.leftFits).map(\.id).sorted()
         baseRight = displays.filter(\.rightFits).map(\.id).sorted()
 
-        var shouldRetry = incomplete
-        let resting = RestingBarState(leftDisplays: baseLeft, rightDisplays: baseRight)
-        if resting != lastResting {
-            if applyRestingSketchyBar(resting) {
-                lastResting = resting
-            } else {
-                shouldRetry = true
-            }
+        pendingRetry = incomplete
+        syncRestingSketchyBar()
+    }
+
+    private func syncRestingSketchyBar() {
+        let resting = RestingBarState(
+            leftDisplays: baseLeft,
+            rightDisplays: baseRight
+        )
+        guard resting != lastResting else { return }
+        if applyRestingSketchyBar(resting) {
+            lastResting = resting
+        } else {
+            lastResting = nil
+            pendingRetry = true
         }
-        pendingRetry = shouldRetry
+    }
+
+    private func isRestingPill(_ target: OverlayTarget) -> Bool {
+        (target.side == .left ? baseLeft : baseRight).contains(target.displayId)
+    }
+
+    private func coverMask(for pill: CGRect) -> CAShapeLayer? {
+        let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
+                                                kCGNullWindowID) as? [[String: Any]] ?? []
+        let path = CGMutablePath()
+        for window in windows {
+            guard window[kCGWindowLayer as String] as? Int == Int(CGWindowLevelForKey(.normalWindow)),
+                  let alpha = window[kCGWindowAlpha as String] as? Double, alpha > 0,
+                  let bounds = window[kCGWindowBounds as String] as? NSDictionary,
+                  let rect = CGRect(dictionaryRepresentation: bounds) else { continue }
+            let covered = pill.intersection(rect)
+            guard !covered.isEmpty else { continue }
+            path.addRect(CGRect(x: covered.minX - pill.minX, y: pill.maxY - covered.maxY,
+                                width: covered.width, height: covered.height))
+        }
+        guard !path.isEmpty else { return nil }
+        let mask = CAShapeLayer()
+        mask.frame = CGRect(origin: .zero, size: pill.size)
+        mask.path = path
+        return mask
+    }
+
+    @discardableResult
+    private func positionOverlay(_ panel: OverlayPanel, for target: OverlayTarget,
+                                 on display: DisplaySpec, width: CGFloat) -> Bool {
+        let sf = display.nsScreen.frame
+        let x = target.side == .left ? sf.minX + MARGIN : sf.maxX - MARGIN - width
+        let resting = isRestingPill(target)
+        let offset = resting ? RESTING_PILL_BOTTOM_OFFSET : BAR_BOTTOM_OFFSET
+        let mask: CAShapeLayer?
+        if resting {
+            let f = display.cgFrame
+            let quartzFrame = CGRect(x: f.minX + x - sf.minX, y: f.maxY - offset - PILL_H,
+                                     width: width, height: PILL_H)
+            guard let covered = coverMask(for: quartzFrame) else { return false }
+            mask = covered
+        } else {
+            mask = nil
+        }
+        let frame = CGRect(x: x, y: sf.minY + offset, width: width, height: PILL_H)
+        if panel.frame != frame {
+            panel.setFrame(frame, display: true)
+        }
+        let layer = panel.contentView?.layer
+        let currentMask = layer?.mask as? CAShapeLayer
+        if currentMask?.path != mask?.path || currentMask?.frame != mask?.frame {
+            layer?.mask = mask
+        }
+        return true
     }
 
     @discardableResult
@@ -576,7 +641,7 @@ private final class OverlayManager {
             for item in RIGHT_ITEMS { args.append(contentsOf: ["--set", item, "drawing=on", "display=\(maskStr)"]) }
         }
         let barHidden = state.leftDisplays.isEmpty && state.rightDisplays.isEmpty
-        args.append(contentsOf: ["--bar", "hidden=\(barHidden ? "on" : "off")", "topmost=off"])
+        args.append(contentsOf: ["--bar", "hidden=\(barHidden ? "on" : "off")"])
         return runProcess(SKETCHYBAR_BIN, args).status == 0
     }
 
@@ -586,16 +651,18 @@ private final class OverlayManager {
             return
         }
 
-        let hoveredCorner = detectCorner(at: pt)
+        let hoveredEdge = detectEdge(at: pt)
+        let enteredEdge = hoveredEdge != previousEdge ? hoveredEdge : nil
+        previousEdge = hoveredEdge
 
         if let active = activeOverlay {
             if (now - lastTileReload) >= TILE_REFRESH_SEC {
                 lastTileReload = now
-                refreshVisibleTiles(side: active.side)
+                refreshVisibleTiles(for: active)
+                if activeOverlay == nil { return }
             }
 
-            if let corner = hoveredCorner, corner != active {
-                showOverlay(corner, now: now)
+            if let edge = enteredEdge, edge != active, showOverlay(edge, now: now) {
                 return
             }
 
@@ -612,21 +679,21 @@ private final class OverlayManager {
             return
         }
 
-        if let corner = hoveredCorner {
-            showOverlay(corner, now: now)
+        if let edge = enteredEdge {
+            showOverlay(edge, now: now)
         }
     }
 
-    private func detectCorner(at pt: CGPoint) -> OverlayTarget? {
+    private func detectEdge(at pt: CGPoint) -> OverlayTarget? {
         for d in displays {
             let f = d.cgFrame
-            guard f.contains(pt), pt.y >= f.maxY - CORNER_EDGE_TOLERANCE else {
+            guard f.contains(pt), SIDE_EDGE_HEIGHT.contains(f.maxY - pt.y) else {
                 continue
             }
-            if !d.leftFits && pt.x <= f.minX + CORNER_EDGE_TOLERANCE {
+            if pt.x <= f.minX + SIDE_EDGE_WIDTH {
                 return OverlayTarget(displayId: d.id, side: .left)
             }
-            if !d.rightFits && pt.x >= f.maxX - CORNER_EDGE_TOLERANCE {
+            if pt.x >= f.maxX - SIDE_EDGE_WIDTH {
                 return OverlayTarget(displayId: d.id, side: .right)
             }
         }
@@ -645,30 +712,44 @@ private final class OverlayManager {
         }
     }
 
-    private func refreshVisibleTiles(side: Side) {
-        switch side {
+    private func refreshVisibleTiles(for target: OverlayTarget) {
+        guard let display = displays.first(where: { $0.id == target.displayId }) else { return }
+        switch target.side {
         case .left:
             _ = sysPillView.reloadTiles()
             _ = healthPillView.reloadTiles()
+            if isRestingPill(target), !positionOverlay(leftPanel, for: target, on: display, width: LEFT_W) {
+                hideOverlay(animated: false)
+            }
         case .right:
             let prevW = rightTotalW
             let newW = layoutRightPill()
-            if abs(newW - prevW) > 0.5, let active = activeOverlay,
-               let spec = displays.first(where: { $0.id == active.displayId }) {
-                let sf = spec.nsScreen.frame
-                rightPanel.setFrame(CGRect(
-                    x: sf.maxX - MARGIN - newW,
-                    y: sf.minY + BAR_BOTTOM_OFFSET,
-                    width: newW,
-                    height: PILL_H
-                ), display: true)
+            if (isRestingPill(target) || abs(newW - prevW) > 0.5),
+               !positionOverlay(rightPanel, for: target, on: display, width: newW) {
+                hideOverlay(animated: false)
             }
         }
     }
 
-    private func showOverlay(_ target: OverlayTarget, now: TimeInterval) {
-        guard let spec = displays.first(where: { $0.id == target.displayId }) else { return }
+    @discardableResult
+    private func showOverlay(_ target: OverlayTarget, now: TimeInterval) -> Bool {
+        guard let spec = displays.first(where: { $0.id == target.displayId }) else { return false }
 
+        let resting = isRestingPill(target)
+        let panel: OverlayPanel
+        let width: CGFloat
+
+        switch target.side {
+        case .left:
+            _ = sysPillView.reloadTiles(force: true)
+            _ = healthPillView.reloadTiles(force: true)
+            width = LEFT_W
+            panel = leftPanel
+        case .right:
+            width = layoutRightPill(force: true)
+            panel = rightPanel
+        }
+        guard positionOverlay(panel, for: target, on: spec, width: width) else { return false }
         if let prev = activeOverlay, prev.side != target.side {
             let prevPanel = (prev.side == .left) ? leftPanel : rightPanel
             prevPanel.alphaValue = 0
@@ -678,32 +759,15 @@ private final class OverlayManager {
         activeOverlay = target
         exitStart = nil
         lastTileReload = now
-
-        let sf = spec.nsScreen.frame
-        let panel: OverlayPanel
-        let originX: CGFloat
-        let width: CGFloat
-
-        switch target.side {
-        case .left:
-            _ = sysPillView.reloadTiles(force: true)
-            _ = healthPillView.reloadTiles(force: true)
-            width = LEFT_W
-            originX = sf.minX + MARGIN
-            panel = leftPanel
-        case .right:
-            width = layoutRightPill(force: true)
-            originX = sf.maxX - MARGIN - width
-            panel = rightPanel
-        }
-
-        panel.setFrame(CGRect(x: originX, y: sf.minY + BAR_BOTTOM_OFFSET, width: width, height: PILL_H), display: true)
-        panel.alphaValue = 0
+        panel.alphaValue = resting ? 1 : 0
         panel.orderFrontRegardless()
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.10
-            panel.animator().alphaValue = 1.0
+        if !resting {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.10
+                panel.animator().alphaValue = 1.0
+            }
         }
+        return true
     }
 
     private func hideOverlay(animated: Bool) {
@@ -712,7 +776,7 @@ private final class OverlayManager {
         exitStart = nil
         let panel = (prev.side == .left) ? leftPanel : rightPanel
 
-        if !animated {
+        if !animated || isRestingPill(prev) {
             panel.alphaValue = 0
             panel.orderOut(nil)
             return

@@ -7,7 +7,7 @@
 | Инструмент | Описание | Документация |
 | --- | --- | --- |
 | `dock/` | **Dock Sweep** и **Dock Reset** — две утилиты для Dock на macOS с установщиком и сборкой универсального бинарника | [dock/README.md](dock/README.md) |
-| `sketchybar/` | Плашки рядом с Dock: CPU/RAM, КБЖУ за сегодня (`health.adrofa.ru`) и AI-квоты (`Gem · Cl · GPT · DS · Kimi`) с оверлеем по углам для узких экранов | [sketchybar/README.md](sketchybar/README.md) |
+| `sketchybar/` | Плашки CPU/RAM, КБЖУ и AI-квот рядом с Dock. Скрытые плашки всплывают при наведении на боковую кромку рядом с нижним углом | [sketchybar/README.md](sketchybar/README.md) |
 
 ## Соглашение по структуре
 

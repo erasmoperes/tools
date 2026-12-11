@@ -58,7 +58,7 @@ sketchybar --add item sys.ram left \
 sketchybar --add bracket sys_pill sys.cpu sys.ram \
            --set sys_pill \
                  background.drawing=on \
-                 background.color=0xd81c1c20 \
+                 background.color=0xf01c1c20 \
                  background.corner_radius=20 \
                  background.height=68 \
                  background.border_width=1 \
@@ -127,7 +127,7 @@ sketchybar --add item health.carbs left \
 sketchybar --add bracket health_pill health.kcal health.protein health.fat health.carbs \
            --set health_pill \
                  background.drawing=on \
-                 background.color=0xd81c1c20 \
+                 background.color=0xf01c1c20 \
                  background.corner_radius=20 \
                  background.height=68 \
                  background.border_width=1 \
@@ -220,13 +220,13 @@ sketchybar --add bracket ai_pill \
                  ai.kimi ai.ds ai.gpt ai.agy_cl ai.agy_gem ai.refresh \
            --set ai_pill \
                  background.drawing=on \
-                 background.color=0xd81c1c20 \
+                 background.color=0xf01c1c20 \
                  background.corner_radius=20 \
                  background.height=68 \
                  background.border_width=1 \
                  background.border_color=0x33ffffff
 
-# Hide overlapping pills on narrow screens and show them above Dock on bottom-corner hover
+# Lift pills above windows on side-edge hover and hide overlapping pills on narrow screens
 sketchybar --add item layout.watcher left \
            --set layout.watcher \
                  width=0 \
